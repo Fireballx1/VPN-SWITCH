@@ -38,6 +38,7 @@ const ID_CHK_AUTO: usize = 110;
 const ID_CHK_BOOT: usize = 111;
 const ID_BTN_SETTINGS: usize = 112;
 const ID_BTN_CLOSE_SETTINGS: usize = 113;
+const ID_BTN_DETECT_ROUTER: usize = 114;
 const ID_STATUS: usize = 120;
 const ID_WIFI: usize = 121;
 // menu
@@ -884,6 +885,45 @@ unsafe fn handle_command(id: usize) {
                 refresh_status(&format!("已填入网关 IP：{}", candidates[0]));
             }
         }
+        ID_BTN_DETECT_ROUTER => {
+            let candidates = gateway_candidates();
+            match candidates.first() {
+                None => refresh_status("没检测到网关，请确认已连上家里 WiFi。"),
+                Some(gw) => {
+                    refresh_status(&format!("正在检测路由器 {} 的代理端口…", gw));
+                    let ports: [(u16, &str); 10] = [
+                        (7890, "OpenClash 混合代理"),
+                        (7891, "Clash"),
+                        (1080, "SOCKS5"),
+                        (10808, "v2rayN"),
+                        (10809, "v2rayN"),
+                        (20171, "sing-box"),
+                        (8080, "HTTP 代理"),
+                        (3128, "Squid"),
+                        (6152, "代理"),
+                        (8888, "HTTP 代理"),
+                    ];
+                    let mut open: Vec<String> = Vec::new();
+                    for (port, name) in ports {
+                        if test_port(gw, port, 300) {
+                            open.push(format!("{}（{}）", port, name));
+                        }
+                    }
+                    if open.is_empty() {
+                        refresh_status(&format!(
+                            "路由器 {} 常见代理端口都没开，OpenClash 可能没运行或端口改过。",
+                            gw
+                        ));
+                    } else {
+                        refresh_status(&format!(
+                            "路由器 {} 开放的代理端口：{}",
+                            gw,
+                            open.join("、")
+                        ));
+                    }
+                }
+            }
+        }
         ID_BTN_TEST => {
             sync_config_from_ui();
             let a = app();
@@ -1662,7 +1702,7 @@ fn main() {
         app().sub_company = create_control("STATIC", "", 1 /* SS_CENTER */, 28, 258, 384, 24, 0, font_small);
         app().btn_phone = create_control("BUTTON", "切换到手机网络", BS_PUSHBUTTON as u32, 28, 292, 384, 62, ID_BTN_PHONE, font_big);
         app().sub_phone = create_control("STATIC", "", 1 /* SS_CENTER */, 28, 358, 384, 24, 0, font_small);
-        label("关窗口收进托盘，退出在托盘右键。 v2.6", 28, 398, 280, font_small);
+        label("关窗口收进托盘，退出在托盘右键。 v2.7", 28, 398, 280, font_small);
         create_control("BUTTON", "设置", BS_PUSHBUTTON as u32, 332, 392, 80, 34, ID_BTN_SETTINGS, font);
 
         // ---- 设置弹窗：所有设置都收在这里 ----
@@ -1681,7 +1721,7 @@ fn main() {
         };
         RegisterClassW(&swc);
         let sstyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let mut srect = RECT { left: 0, top: 0, right: s(470), bottom: s(520) };
+        let mut srect = RECT { left: 0, top: 0, right: s(470), bottom: s(564) };
         AdjustWindowRect(&mut srect, sstyle, 0);
         let settings_hwnd = CreateWindowExW(
             0,
@@ -1720,21 +1760,22 @@ fn main() {
 
         ctl_s("BUTTON", "测试手机代理连通性", BS_PUSHBUTTON as u32, 28, 234, 200, 36, ID_BTN_TEST, font);
         ctl_s("BUTTON", "公司默认配置", BS_PUSHBUTTON as u32, 242, 234, 200, 36, ID_BTN_OFF, font);
+        ctl_s("BUTTON", "检测路由器代理端口（家里 WiFi）", BS_PUSHBUTTON as u32, 28, 282, 414, 36, ID_BTN_DETECT_ROUTER, font);
 
         app().chk_auto = ctl_s(
             "BUTTON",
             "按 WiFi 自动切换（公司 WiFi 用公司代理，手机热点用手机代理）",
-            BS_AUTOCHECKBOX as u32, 28, 286, 414, 30, ID_CHK_AUTO, font,
+            BS_AUTOCHECKBOX as u32, 28, 330, 414, 30, ID_CHK_AUTO, font,
         );
         set_checked(app().chk_auto, cfg.auto_switch);
         app().chk_boot = ctl_s(
             "BUTTON",
             "开机自启（登录后自动在托盘运行，关窗口不退出）",
-            BS_AUTOCHECKBOX as u32, 28, 318, 414, 30, ID_CHK_BOOT, font,
+            BS_AUTOCHECKBOX as u32, 28, 362, 414, 30, ID_CHK_BOOT, font,
         );
         set_checked(app().chk_boot, autostart_on());
-        app().settings_status = ctl_s("STATIC", "", 0, 28, 358, 414, 76, 0, font);
-        ctl_s("BUTTON", "保存并关闭", BS_PUSHBUTTON as u32, 28, 446, 414, 42, ID_BTN_CLOSE_SETTINGS, font_bold);
+        app().settings_status = ctl_s("STATIC", "", 0, 28, 402, 414, 76, 0, font);
+        ctl_s("BUTTON", "保存并关闭", BS_PUSHBUTTON as u32, 28, 490, 414, 42, ID_BTN_CLOSE_SETTINGS, font_bold);
 
         tray_add(icon);
         SetTimer(hwnd, TIMER_ID, 5000, None);
