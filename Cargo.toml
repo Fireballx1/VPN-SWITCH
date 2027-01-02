@@ -1,6 +1,6 @@
 [package]
 name = "proxy-switch"
-version = "2.7.0"
+version = "3.0.0"
 description = "WiFi and system proxy switcher for Windows"
 repository = "https://github.com/Fireballx1/VPN-SWITCH"
 edition = "2021"

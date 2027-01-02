@@ -1,5 +1,6 @@
-// 代理切换 Proxy Switch (Rust / Win32, no GUI framework)
-// 公司 WiFi -> 127.0.0.1:7879，手机热点 -> 手机 IP:端口，按 SSID 自动切换，托盘常驻。
+// 代理切换 Proxy Switch v3.0 (Rust / Win32, no GUI framework)
+// 三模式：公司（本机公司代理）/ 代理（网关 IP:7890，手机热点或家里路由器）/ 直连（关代理）。
+// 自动判定与网络探测全部在后台线程，界面线程只读缓存，避免卡顿。托盘常驻。
 #![windows_subsystem = "windows"]
 
 use std::ffi::OsString;
@@ -19,8 +20,9 @@ use windows_sys::Win32::Networking::WinInet::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::*;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -38,7 +40,9 @@ const ID_CHK_AUTO: usize = 110;
 const ID_CHK_BOOT: usize = 111;
 const ID_BTN_SETTINGS: usize = 112;
 const ID_BTN_CLOSE_SETTINGS: usize = 113;
-const ID_BTN_DETECT_ROUTER: usize = 114;
+const ID_BTN_DIRECT: usize = 114;
+const ID_COMPANY_SSID: usize = 115;
+const ID_PHONE_SSID: usize = 116;
 const ID_STATUS: usize = 120;
 const ID_WIFI: usize = 121;
 // menu
@@ -49,10 +53,34 @@ const IDM_OFF: usize = 1004;
 const IDM_BOOT: usize = 1005;
 const IDM_EXIT: usize = 1006;
 const IDM_SETTINGS: usize = 1007;
+const IDM_DIRECT: usize = 1008;
 
 const WM_TRAYICON: u32 = WM_USER + 1;
 const WM_WIFI_RESULT: u32 = WM_USER + 2;
 const WM_SHOW_MAIN: u32 = WM_USER + 3;
+const WM_PROBE_RESULT: u32 = WM_USER + 4;
+
+// 三模式
+const MODE_COMPANY: usize = 0;
+const MODE_PROXY: usize = 1;
+const MODE_DIRECT: usize = 2;
+fn mode_name(m: usize) -> &'static str {
+    match m {
+        MODE_COMPANY => "公司",
+        MODE_PROXY => "代理",
+        _ => "直连",
+    }
+}
+
+// 后台探测结果（探测线程写入，界面线程在 WM_PROBE_RESULT 时取走）
+struct ProbeResult {
+    ssid: String,
+    gp: bool,
+    gateway: String,
+    proxy_ok: bool,
+    manual_proxy: bool, // true = 用户点了「代理」按钮触发的探测
+}
+static PROBE_RESULT: std::sync::Mutex<Option<ProbeResult>> = std::sync::Mutex::new(None);
 const TIMER_ID: usize = 1;
 const TIMER_STARTUP: usize = 2;
 const TIMER_RETURN: usize = 3;
@@ -60,6 +88,11 @@ const TIMER_RETURN: usize = 3;
 const INK: u32 = 0x002F261E; // #1E262F as COLORREF (BGR)
 const SLATE: u32 = 0x007C715F; // #5F717C
 const ORANGE: u32 = 0x000051FF; // #FF5100
+const CARD_BG: u32 = 0x00F7F6F4; // #F4F6F7
+const SEG_BG: u32 = 0x00F2F1EE; // #EEF1F2
+const BORDER: u32 = 0x00E1DED8; // #D8DEE1
+const FAINT: u32 = 0x00ADA79A; // #9AA7AD
+const WHITE: u32 = 0x00FFFFFF;
 
 fn wide(s: &str) -> Vec<u16> {
     OsString::from(s).encode_wide().chain([0]).collect()
@@ -84,11 +117,11 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             company_ip: "127.0.0.1".into(),
-            company_port: "7879".into(),
+            company_port: "".into(),
             phone_ip: String::new(),
-            phone_port: String::new(),
-            company_ssid: "ams-OSRAM corp.WiFi".into(),
-            phone_ssid: "任意门".into(),
+            phone_port: "7890".into(),
+            company_ssid: "公司WiFi名称".into(),
+            phone_ssid: "手机热点名称".into(),
             auto_switch: true,
         }
     }
@@ -359,7 +392,7 @@ unsafe fn current_ssid() -> String {
                 let dot11 = &attr.wlanAssociationAttributes.dot11Ssid;
                 let len = (dot11.uSSIDLength as usize).min(32);
                 // 优先用配置文件名（Windows 列表里显示的名字），
-                // 广播 SSID 可能与之不同，如 ams-osram vs ams-OSRAM corp. WiFi
+                // 广播 SSID 可能与之不同，如广播名与系统保存的配置名不同
                 ssid = from_wide(&attr.strProfileName);
                 if ssid.is_empty() {
                     ssid = String::from_utf8_lossy(&dot11.ucSSID[..len]).into_owned();
@@ -463,18 +496,28 @@ struct App {
     hwnd: HWND,
     settings_hwnd: HWND,
     settings_status: HWND,
-    sub_company: HWND,
-    sub_phone: HWND,
+    auto_label: HWND,
     status: HWND,
     wifi: HWND,
     company_ip: HWND,
     company_port: HWND,
-    phone_ip: HWND,
     phone_port: HWND,
+    company_ssid_edit: HWND,
+    phone_ssid_edit: HWND,
     chk_auto: HWND,
     chk_boot: HWND,
     btn_company: HWND,
     btn_phone: HWND,
+    btn_direct: HWND,
+    font: HFONT,
+    font_big: HFONT,
+    mode: Option<usize>,
+    cached_ssid: String,
+    cached_gateway: String,
+    cached_proxy: String,
+    gp_cached: bool,
+    probe_inflight: bool,
+    pending_manual_proxy: bool,
     switching: bool,
     pending_target: usize,
     prev_ssid: String,
@@ -487,6 +530,13 @@ struct App {
     gp_was_connected: Option<bool>,
     gp_disconnected_at: Option<Instant>,
     gp_grace_until: Option<Instant>,
+    status_note: String,
+    hover: i32, // -1 无，0/1/2 三段，3 设置按钮
+    set_auto: bool,   // 设置弹窗「自动判定」开关状态
+    set_boot: bool,   // 设置弹窗「开机自启」开关状态
+    settings_hover: i32, // -1 无，0 自动判定开关，1 开机自启开关，2 保存按钮
+    settings_text: String,
+    focused_edit: usize, // 设置弹窗当前聚焦的输入框控件 ID，0 无（焦点框橙边）
     first_auto: bool,
     really_exit: bool,
     tray_hint_shown: bool,
@@ -525,55 +575,41 @@ unsafe fn sync_config_from_ui() {
     let a = app();
     a.config.company_ip = get_text(a.company_ip);
     a.config.company_port = get_text(a.company_port);
-    a.config.phone_ip = get_text(a.phone_ip);
     a.config.phone_port = get_text(a.phone_port);
-    a.config.auto_switch = is_checked(a.chk_auto);
+    a.config.company_ssid = get_text(a.company_ssid_edit);
+    a.config.phone_ssid = get_text(a.phone_ssid_edit);
+    a.config.auto_switch = a.set_auto;
 }
 
 unsafe fn refresh_status(note: &str) {
-    let ssid = current_ssid();
+    // 只读缓存，禁止在这里查 WLAN/网关（v2.7 卡顿的根源）；主窗口全自绘，只请求重绘
     let a = app();
-    set_text(
-        a.wifi,
-        &if ssid.is_empty() {
-            "当前 WiFi：未连接".to_string()
-        } else {
-            format!("当前 WiFi：{}", ssid)
-        },
-    );
-    let (enabled, server) = current_proxy();
-    let mut text = format!(
-        "当前代理：{}\r\n地址：{}",
-        if enabled { "已启用" } else { "已关闭" },
-        if server.is_empty() { "（未设置）" } else { &server }
-    );
+    a.status_note = note.to_string();
+    let mode_text = match a.mode {
+        Some(m) => format!("当前模式：{}", mode_name(m)),
+        None => "当前模式：判定中…".to_string(),
+    };
+    let mut text = format!("{} · {}", mode_text, a.cached_proxy);
     if !note.is_empty() {
-        text.push_str("\r\n");
+        text.push_str(" · ");
         text.push_str(note);
     }
-    set_text(a.status, &text);
-    if !a.settings_status.is_null() {
-        set_text(a.settings_status, &text);
+    a.settings_text = text;
+    if !a.hwnd.is_null() {
+        InvalidateRect(a.hwnd, null(), 0);
     }
-    if !a.sub_company.is_null() {
-        set_text(a.sub_company, &format!("公司代理 {}:{}", get_text(a.company_ip), get_text(a.company_port)));
-        let pip = get_text(a.phone_ip);
-        let pport = get_text(a.phone_port);
-        set_text(
-            a.sub_phone,
-            &if pip.is_empty() || pport.is_empty() {
-                "手机代理（在设置里填 IP 和端口）".to_string()
-            } else {
-                format!("手机代理 {}:{}", pip, pport)
-            },
-        );
+    if !a.settings_hwnd.is_null() {
+        InvalidateRect(a.settings_hwnd, null(), 0);
     }
 }
 
 unsafe fn show_settings() {
     let a = app();
-    set_checked(a.chk_boot, autostart_on());
+    a.focused_edit = 0;
+    a.set_boot = autostart_on();
+    a.set_auto = a.config.auto_switch;
     ShowWindow(a.settings_hwnd, SW_SHOW);
+    InvalidateRect(a.settings_hwnd, null(), 0);
     EnableWindow(a.hwnd, 0);
     SetForegroundWindow(a.settings_hwnd);
     refresh_status("");
@@ -671,9 +707,11 @@ unsafe fn show_tray_menu() {
     };
     add(IDM_OPEN, "打开窗口", MF_STRING);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    add(IDM_COMPANY, "切到公司代理", MF_STRING);
-    add(IDM_PHONE, "切到手机代理", MF_STRING);
-    add(IDM_OFF, "公司默认配置", MF_STRING);
+    let mode = app().mode;
+    let mf = |m: usize| if mode == Some(m) { MF_STRING | MF_CHECKED } else { MF_STRING };
+    add(IDM_COMPANY, "公司模式", mf(MODE_COMPANY));
+    add(IDM_PHONE, "代理模式", mf(MODE_PROXY));
+    add(IDM_DIRECT, "直连模式", mf(MODE_DIRECT));
     add(IDM_SETTINGS, "设置", MF_STRING);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     add(
@@ -776,189 +814,246 @@ unsafe fn arm_return_timer() -> u64 {
     log_line(&format!("return timer armed {}min", mins));
     mins
 }
-unsafe fn check_gp_transition() {
-    // WiFi 切换期间及切换后 10 秒内，GlobalProtect 隧道会抖动，
-    // 这期间不做状态判断，避免误报、误记断开时刻
-    if app().switching {
-        return;
-    }
-    if let Some(until) = app().gp_grace_until {
-        if Instant::now() < until {
-            return;
-        }
-        app().gp_grace_until = None;
-        // 宽限期结束，以当前状态为基准重新记录，不算作一次断开/重连
-        app().gp_was_connected = Some(gp_connected());
-        return;
-    }
-    let connected = gp_connected();
-    let a = app();
-    if a.gp_was_connected == Some(true) && !connected {
-        a.gp_disconnected_at = Some(Instant::now());
-        log_line("gp disconnected, 55min return clock starts");
-        // 已经在手机网络上时，断开即开始回切计时
-        if eq_norm(&current_ssid(), &a.config.phone_ssid.clone()) {
-            arm_return_timer();
-        }
-    }
-    if connected {
-        a.gp_disconnected_at = None;
-    }
-    a.gp_was_connected = Some(connected);
-}
 unsafe fn cancel_return_timer() {
     KillTimer(app().hwnd, TIMER_RETURN);
 }
-unsafe fn switch_company() {
-    sync_config_from_ui();
-    let a = app();
-    match parse_ip_port(&a.config.company_ip.clone(), &a.config.company_port.clone()) {
-        Some((ip, port)) => {
-            a.config.save();
-            set_proxy(&ip, port);
-            cancel_return_timer();
-            refresh_status("已切到公司默认配置。");
-        }
-        None => {
-            show_settings();
-        }
-    }
+unsafe fn proxy_port() -> u16 {
+    app().config.phone_port.trim().parse::<u16>().ok().filter(|p| *p != 0).unwrap_or(7890)
 }
-unsafe fn switch_phone(manual: bool) {
+
+// 应用一个模式（界面线程调用，只写注册表和缓存，不做网络探测）
+unsafe fn apply_mode(mode: usize, gateway: &str, note: &str) {
     sync_config_from_ui();
     let a = app();
-    let parsed = parse_ip_port(&a.config.phone_ip.clone(), &a.config.phone_port.clone());
-    let (ip, port) = match parsed {
-        Some(v) => v,
-        None => {
-            if manual {
-                show_settings();
+    match mode {
+        MODE_COMPANY => {
+            match parse_ip_port(&a.config.company_ip.clone(), &a.config.company_port.clone()) {
+                Some((ip, port)) => {
+                    set_proxy(&ip, port);
+                    a.cached_proxy = format!("代理地址：{}:{}", ip, port);
+                }
+                None => {
+                    show_settings();
+                    return;
+                }
             }
-            return;
+            cancel_return_timer();
         }
-    };
-    if !test_port(&ip, port, 2000) {
-        if manual {
-            let ans = msgbox(
-                &format!("连不上 {}:{}，切换后可能上不了网。还要切换吗？", ip, port),
-                MB_YESNO | MB_ICONWARNING,
-            );
-            if ans != IDYES {
+        MODE_PROXY => {
+            if gateway.is_empty() {
                 return;
             }
-        } else {
-            return;
+            let port = proxy_port();
+            set_proxy(gateway, port);
+            a.cached_gateway = gateway.to_string();
+            a.cached_proxy = format!("代理地址：{}:{}", gateway, port);
+            a.phone_pending = false;
+            // 55 分钟回切只在公司场景武装：曾断开 GP 且当前在公司 WiFi 或手机热点。
+            // 在家里路由器等其他 WiFi 用代理模式不计时、不回切。
+            let company_scene = eq_norm(&a.cached_ssid.clone(), &a.config.company_ssid.clone())
+                || eq_norm(&a.cached_ssid.clone(), &a.config.phone_ssid.clone());
+            if a.gp_disconnected_at.is_some() && company_scene {
+                arm_return_timer();
+            } else {
+                cancel_return_timer();
+            }
+        }
+        _ => {
+            disable_proxy();
+            a.cached_proxy = "代理已关闭（直连）".to_string();
+            a.phone_pending = false;
+            cancel_return_timer();
         }
     }
-    app().phone_pending = false;
+    app().mode = Some(mode);
     app().config.save();
-    set_proxy(&ip, port);
-    arm_return_timer();
-    refresh_status("已切到手机代理。");
+    log_line(&format!("mode={} ssid={} gateway={}", mode_name(mode), app().cached_ssid, gateway));
+    refresh_status(note);
 }
-unsafe fn detect_phone_ip() -> Vec<String> {
-    let candidates = gateway_candidates();
-    if let Some(first) = candidates.first() {
-        set_text(app().phone_ip, first);
+
+// 后台探测：查 SSID、GlobalProtect、网关、网关代理端口，全部不在界面线程
+unsafe fn spawn_probe(manual_proxy: bool) {
+    if app().probe_inflight {
+        if manual_proxy {
+            app().pending_manual_proxy = true;
+        }
+        return;
     }
-    candidates
+    app().probe_inflight = true;
+    let hwnd = app().hwnd as isize;
+    let port = proxy_port();
+    std::thread::spawn(move || {
+        let (ssid, gp, gateway, proxy_ok) = unsafe {
+            let ssid = current_ssid();
+            let gp = gp_connected();
+            let gateway = gateway_candidates().into_iter().next().unwrap_or_default();
+            let proxy_ok = !gateway.is_empty() && test_port(&gateway, port, 800);
+            (ssid, gp, gateway, proxy_ok)
+        };
+        *PROBE_RESULT.lock().unwrap() = Some(ProbeResult {
+            ssid,
+            gp,
+            gateway,
+            proxy_ok,
+            manual_proxy,
+        });
+        unsafe {
+            PostMessageW(hwnd as HWND, WM_PROBE_RESULT, 0, 0);
+        }
+    });
 }
+
+unsafe fn handle_probe_result() {
+    app().probe_inflight = false;
+    if app().pending_manual_proxy {
+        app().pending_manual_proxy = false;
+        spawn_probe(true);
+    }
+    let r = match PROBE_RESULT.lock().unwrap().take() {
+        Some(r) => r,
+        None => return,
+    };
+    let a = app();
+    let ssid_changed = a.last_ssid.as_deref() != Some(r.ssid.as_str());
+    if ssid_changed {
+        a.manual_hold = false;
+        a.last_ssid = Some(r.ssid.clone());
+    }
+    a.cached_ssid = r.ssid.clone();
+    if !r.gateway.is_empty() {
+        a.cached_gateway = r.gateway.clone();
+    }
+
+    // WiFi 切换后 10 秒宽限：GP 隧道抖动期间不做判定（手动代理等待就绪除外）
+    let in_grace = a
+        .gp_grace_until
+        .map(|until| Instant::now() < until)
+        .unwrap_or(false);
+    if in_grace && !r.manual_proxy && !a.phone_pending {
+        refresh_status("");
+        return;
+    }
+    if !in_grace {
+        // GlobalProtect 状态变迁
+        if a.gp_was_connected == Some(true) && !r.gp {
+            a.gp_disconnected_at = Some(Instant::now());
+            log_line("gp disconnected, 55min return clock starts");
+            // 已在代理模式且公司场景：断开即武装 55 分钟回切
+            let company_scene = eq_norm(&r.ssid, &a.config.company_ssid.clone())
+                || eq_norm(&r.ssid, &a.config.phone_ssid.clone());
+            if a.mode == Some(MODE_PROXY) && company_scene {
+                arm_return_timer();
+            }
+        }
+        if r.gp {
+            a.gp_disconnected_at = None;
+            cancel_return_timer();
+        }
+        a.gp_was_connected = Some(r.gp);
+    }
+    a.gp_cached = r.gp;
+
+    // 手动点了「代理」：网关代理通就直接切，不通去切手机热点
+    if r.manual_proxy {
+        if r.gp {
+            log_line("proxy mode blocked: GlobalProtect connected");
+            show_window();
+            refresh_status("未切换：GlobalProtect 还连着。");
+            msgbox(
+                "GlobalProtect 还连着，现在切代理模式流量还是走公司网关。\n请先在 GlobalProtect 里点「中断连接」（允许断开 1 小时），再点「代理」。",
+                MB_OK | MB_ICONWARNING,
+            );
+            return;
+        }
+        if r.proxy_ok {
+            app().manual_hold = true;
+            apply_mode(MODE_PROXY, &r.gateway.clone(), "已切到代理模式（手动保持）。");
+        } else if eq_norm(&r.ssid, &app().config.phone_ssid.clone()) {
+            // 已在手机热点但代理还没就绪：后台重试，不弹窗
+            app().manual_hold = true;
+            app().phone_pending = true;
+            refresh_status("已连上手机热点，等待代理就绪，通了自动切换。");
+        } else {
+            refresh_status("当前网关没有代理，尝试切到手机热点…");
+            start_wifi_switch(1);
+        }
+        return;
+    }
+
+    // 代理等待就绪（切 WiFi 后或手动代理后）：通了自动切
+    if a.phone_pending {
+        if r.proxy_ok && !r.gp {
+            apply_mode(MODE_PROXY, &r.gateway.clone(), "代理已就绪，已切到代理模式。");
+        }
+        return;
+    }
+
+    if !a.config.auto_switch || a.manual_hold || a.switching {
+        refresh_status("");
+        return;
+    }
+
+    // 自动判定：GP 连着或公司 WiFi -> 公司；网关代理通 -> 代理；否则直连
+    let on_company = eq_norm(&r.ssid, &a.config.company_ssid.clone());
+    let target = if r.gp || on_company {
+        MODE_COMPANY
+    } else if r.proxy_ok {
+        MODE_PROXY
+    } else {
+        MODE_DIRECT
+    };
+    if a.mode == Some(target)
+        && (target != MODE_PROXY || a.cached_gateway == r.gateway)
+        && !ssid_changed
+        && !a.first_auto
+    {
+        refresh_status("");
+        return;
+    }
+    let note = match target {
+        MODE_COMPANY => "自动判定：公司模式。",
+        MODE_PROXY => "自动判定：代理模式。",
+        _ => "自动判定：直连模式。",
+    };
+    let was_first = a.first_auto;
+    apply_mode(target, &r.gateway.clone(), note);
+    if IsWindowVisible(app().hwnd) == 0 && !was_first {
+        balloon("代理切换", &format!("已自动切到{}模式。", mode_name(target)));
+    }
+    app().first_auto = false;
+}
+
 unsafe fn handle_command(id: usize) {
     match id {
-        ID_BTN_COMPANY | IDM_COMPANY => start_wifi_switch(0),
+        ID_BTN_COMPANY | IDM_COMPANY => {
+            if id == IDM_COMPANY {
+                show_window();
+            }
+            manual_company();
+        }
         ID_BTN_PHONE | IDM_PHONE => {
             if id == IDM_PHONE {
                 show_window();
             }
-            start_wifi_switch(1);
+            // 先后台探测当前网关，通就直接切代理，不通再切手机热点
+            refresh_status("正在检测当前网关的代理…");
+            spawn_probe(true);
         }
-        ID_BTN_DETECT => {
-            let candidates = detect_phone_ip();
-            if candidates.is_empty() {
-                refresh_status("没检测到网关，请确认已连上手机热点或 USB 共享网络。");
-            } else if candidates.len() > 1 {
-                refresh_status(&format!(
-                    "检测到多个网关（{}），已填 WiFi 那个，不对就手动改。",
-                    candidates.join("、")
-                ));
-            } else {
-                refresh_status(&format!("已填入网关 IP：{}", candidates[0]));
-            }
-        }
-        ID_BTN_DETECT_ROUTER => {
-            let candidates = gateway_candidates();
-            match candidates.first() {
-                None => refresh_status("没检测到网关，请确认已连上家里 WiFi。"),
-                Some(gw) => {
-                    refresh_status(&format!("正在检测路由器 {} 的代理端口…", gw));
-                    let ports: [(u16, &str); 10] = [
-                        (7890, "OpenClash 混合代理"),
-                        (7891, "Clash"),
-                        (1080, "SOCKS5"),
-                        (10808, "v2rayN"),
-                        (10809, "v2rayN"),
-                        (20171, "sing-box"),
-                        (8080, "HTTP 代理"),
-                        (3128, "Squid"),
-                        (6152, "代理"),
-                        (8888, "HTTP 代理"),
-                    ];
-                    let mut open: Vec<String> = Vec::new();
-                    for (port, name) in ports {
-                        if test_port(gw, port, 300) {
-                            open.push(format!("{}（{}）", port, name));
-                        }
-                    }
-                    if open.is_empty() {
-                        refresh_status(&format!(
-                            "路由器 {} 常见代理端口都没开，OpenClash 可能没运行或端口改过。",
-                            gw
-                        ));
-                    } else {
-                        refresh_status(&format!(
-                            "路由器 {} 开放的代理端口：{}",
-                            gw,
-                            open.join("、")
-                        ));
-                    }
-                }
-            }
-        }
-        ID_BTN_TEST => {
-            sync_config_from_ui();
-            let a = app();
-            match parse_ip_port(&a.config.phone_ip.clone(), &a.config.phone_port.clone()) {
-                Some((ip, port)) => {
-                    if test_port(&ip, port, 2000) {
-                        refresh_status(&format!("手机代理 {}:{} 可以连通。", ip, port));
-                    } else {
-                        refresh_status(&format!(
-                            "连不上 {}:{}，检查手机代理 App 是否开着、端口对不对、是否同一网络。",
-                            ip, port
-                        ));
-                    }
-                }
-                None => {
-                    msgbox("先填手机 IP 和端口，格式要对。", MB_OK | MB_ICONWARNING);
-                }
-            }
-        }
-        ID_BTN_OFF | IDM_OFF => {
-            // 手动点「公司默认配置」：代理切回公司默认（127.0.0.1:7879），不再是关闭代理
-            // 并保持手动状态，自动切换不再抢回去，直到 WiFi 变化或手动切手机
+        ID_BTN_DIRECT | IDM_DIRECT => {
             app().manual_hold = true;
-            switch_company();
-            refresh_status("已切到公司默认配置（手动保持，自动切换已暂停）。");
+            apply_mode(MODE_DIRECT, "", "已切到直连模式（手动保持）。");
         }
         ID_CHK_AUTO => {
             sync_config_from_ui();
             app().config.save();
+            app().manual_hold = false;
+            refresh_status("");
             if app().config.auto_switch {
-                auto_switch(true);
+                spawn_probe(false);
             }
         }
         ID_CHK_BOOT => {
-            let on = is_checked(app().chk_boot);
+            let on = app().set_boot;
             set_autostart(on);
             refresh_status(if on {
                 "已开启开机自启，登录后自动在托盘运行。"
@@ -970,12 +1065,15 @@ unsafe fn handle_command(id: usize) {
             show_window();
             show_settings();
         }
-        ID_BTN_CLOSE_SETTINGS => hide_settings(),
+        ID_BTN_CLOSE_SETTINGS => {
+            hide_settings();
+            spawn_probe(false);
+        }
         IDM_OPEN => show_window(),
         IDM_BOOT => {
             let on = !autostart_on();
             set_autostart(on);
-            set_checked(app().chk_boot, on);
+            app().set_boot = on;
         }
         IDM_EXIT => {
             sync_config_from_ui();
@@ -987,6 +1085,19 @@ unsafe fn handle_command(id: usize) {
     }
 }
 
+unsafe fn manual_company() {
+    sync_config_from_ui();
+    if parse_ip_port(&app().config.company_ip.clone(), &app().config.company_port.clone()).is_none() {
+        show_settings();
+        return;
+    }
+    app().manual_hold = true;
+    if eq_norm(&app().cached_ssid.clone(), &app().config.company_ssid.clone()) {
+        apply_mode(MODE_COMPANY, "", "已切到公司模式（手动保持）。");
+    } else {
+        start_wifi_switch(0);
+    }
+}
 
 // ---------- 手动切换：先切 WiFi，再切代理 ----------
 // 结果码：0 成功，1 没找到目标网络，2 连接失败已退回，3 连接失败且没退回
@@ -1152,57 +1263,21 @@ unsafe fn start_wifi_switch(target: usize) {
     if app().switching {
         return;
     }
-    if target == 1 {
-        app().manual_hold = false;
-    }
-    if target == 1 && gp_connected() {
-        log_line("phone switch blocked: GlobalProtect connected");
-        show_window();
-        refresh_status("未切换：GlobalProtect 还连着。");
-        msgbox(
-            "GlobalProtect 还连着，现在切到手机热点流量还是走公司网关。\n请先在 GlobalProtect 里点「中断连接」（允许断开 1 小时），再点切换到手机网络。",
-            MB_OK | MB_ICONWARNING,
-        );
-        return;
-    }
     sync_config_from_ui();
     let a = app();
-    // 代理配置先校验，缺了先去设置里填，不动 WiFi
-    let valid = if target == 0 {
-        parse_ip_port(&a.config.company_ip.clone(), &a.config.company_port.clone()).is_some()
-    } else {
-        // 手机 IP 可以自动检测，端口必须先填
-        a.config.phone_port.trim().parse::<u16>().map(|p| p != 0).unwrap_or(false)
-    };
-    if !valid {
-        show_settings();
-        return;
-    }
     let target_ssid = if target == 0 {
         a.config.company_ssid.clone()
     } else {
         a.config.phone_ssid.clone()
     };
-    let current = current_ssid();
-    log_line(&format!(
-        "click target={} current_ssid={}",
-        target_ssid, current
-    ));
-    if eq_norm(&current, &target_ssid) {
-        // 已经在这个 WiFi 上，只切代理
-        if target == 0 {
-            switch_company();
-        } else {
-            detect_phone_ip();
-            switch_phone(true);
-        }
-        return;
-    }
+    let current = a.cached_ssid.clone();
+    log_line(&format!("click target={} current_ssid={}", target_ssid, current));
     a.switching = true;
     a.pending_target = target;
     a.prev_ssid = current.clone();
     EnableWindow(a.btn_company, 0);
     EnableWindow(a.btn_phone, 0);
+    EnableWindow(a.btn_direct, 0);
     refresh_status(&format!("正在查找并连接 WiFi「{}」…", target_ssid));
     let hwnd = a.hwnd as isize;
     let company_ssid = a.config.company_ssid.clone();
@@ -1217,6 +1292,7 @@ unsafe fn handle_wifi_result(code: usize, flags: isize) {
     a.switching = false;
     EnableWindow(a.btn_company, 1);
     EnableWindow(a.btn_phone, 1);
+    EnableWindow(a.btn_direct, 1);
     let target = a.pending_target;
     let target_ssid = if target == 0 {
         a.config.company_ssid.clone()
@@ -1226,51 +1302,32 @@ unsafe fn handle_wifi_result(code: usize, flags: isize) {
     let prev = a.prev_ssid.clone();
     if code == 0 {
         a.gp_grace_until = Some(Instant::now() + Duration::from_secs(10));
+        a.cached_ssid = target_ssid.clone();
+        a.last_ssid = Some(target_ssid.clone());
+        a.manual_hold = true;
     }
     if code != 1 {
         a.silent_return = false;
     }
     match code {
         0 => {
-            a.last_ssid = Some(target_ssid.clone());
             if target == 0 {
-                switch_company();
+                apply_mode(MODE_COMPANY, "", "已切到公司模式。");
             } else {
-                detect_phone_ip();
-                sync_config_from_ui();
-                match parse_ip_port(
-                    &app().config.phone_ip.clone(),
-                    &app().config.phone_port.clone(),
-                ) {
-                    Some((ip, port)) if test_port(&ip, port, 2000) => {
-                        app().phone_pending = false;
-                        app().config.save();
-                        set_proxy(&ip, port);
-                        arm_return_timer();
-                        refresh_status("已切到手机网络。");
-                    }
-                    Some((ip, port)) => {
-                        // WiFi 刚连上时 IP/网关可能还没就绪，先不报错，
-                        // 后台每 5 秒重试，通了自动切代理
-                        app().phone_pending = true;
-                        refresh_status(&format!(
-                            "已连上「{}」，等待手机代理 {}:{} 就绪，通了自动切换。",
-                            target_ssid, ip, port
-                        ));
-                    }
-                    None => show_settings(),
-                }
+                // WiFi 刚连上网关可能还没就绪：后台探测重试，不弹窗
+                app().phone_pending = true;
+                refresh_status(&format!("已连上「{}」，等待代理就绪，通了自动切换。", target_ssid));
+                spawn_probe(false);
             }
         }
         1 => {
-            // 没找到目标网络：WiFi 和代理都没动
             if app().silent_return {
-                // 55 分钟自动回切但不在公司附近（比如在家）：安静放弃，不弹窗
                 app().silent_return = false;
                 refresh_status("附近没有公司 WiFi，保持当前网络不变。");
                 balloon("代理切换", "附近没有公司 WiFi，保持当前网络不变。");
                 return;
             }
+            app().manual_hold = false;
             refresh_status(&format!("未切换：附近没找到「{}」。", target_ssid));
             show_window();
             let text = if flags == 0 {
@@ -1292,7 +1349,9 @@ unsafe fn handle_wifi_result(code: usize, flags: isize) {
             msgbox(&text, MB_OK | MB_ICONWARNING);
         }
         2 => {
+            a.cached_ssid = prev.clone();
             a.last_ssid = Some(prev.clone());
+            app().manual_hold = false;
             refresh_status(&format!("连接「{}」失败，已退回「{}」。", target_ssid, prev));
             show_window();
             msgbox(
@@ -1304,6 +1363,7 @@ unsafe fn handle_wifi_result(code: usize, flags: isize) {
             );
         }
         _ => {
+            app().manual_hold = false;
             refresh_status(&format!("连接「{}」失败。", target_ssid));
             show_window();
             msgbox(
@@ -1317,154 +1377,51 @@ unsafe fn handle_wifi_result(code: usize, flags: isize) {
     }
 }
 
-// ---------- Auto switch by SSID ----------
-unsafe fn auto_switch(force: bool) {
-    if app().switching {
-        return;
-    }
-    let ssid = current_ssid();
-    let a = app();
-    let changed = a.last_ssid.as_deref() != Some(ssid.as_str());
-    if changed {
-        a.manual_hold = false;
-    }
-    let on_phone = eq_norm(&ssid, &a.config.phone_ssid);
-    if !changed && !force && !a.phone_pending && !on_phone {
-        return;
-    }
-    a.last_ssid = Some(ssid.clone());
-    // 家里等其他 WiFi：完全不管，代理不动，55 分钟回切计时也取消
-    if !ssid.is_empty()
-        && !eq_norm(&ssid, &a.config.company_ssid)
-        && !eq_norm(&ssid, &a.config.phone_ssid)
-    {
-        cancel_return_timer();
-    }
-    if !is_checked(a.chk_auto) {
-        if changed || force {
-            refresh_status("");
-        }
-        return;
-    }
-    if eq_norm(&ssid, &a.config.company_ssid) {
-        a.phone_pending = false;
-        sync_config_from_ui();
-        if let Some((ip, port)) =
-            parse_ip_port(&app().config.company_ip.clone(), &app().config.company_port.clone())
-        {
-            set_proxy(&ip, port);
-            refresh_status("检测到公司 WiFi，已自动切到公司代理。");
-            if IsWindowVisible(app().hwnd) == 0 && !app().first_auto {
-                balloon("代理切换", &format!("公司 WiFi，已切到公司代理 {}:{}", ip, port));
-            }
-        }
-    } else if eq_norm(&ssid, &a.config.phone_ssid) {
-        let in_grace = app()
-            .gp_grace_until
-            .map(|until| Instant::now() < until)
-            .unwrap_or(false);
-        if !in_grace && gp_connected() {
-            // GlobalProtect 连着（或重连了）：代理不许留在手机配置，切回公司
-            app().phone_pending = true;
-            sync_config_from_ui();
-            let company = format!(
-                "{}:{}",
-                app().config.company_ip.trim(),
-                app().config.company_port.trim()
-            );
-            let (_, server) = current_proxy();
-            if server != company {
-                if let Some((ip, port)) = parse_ip_port(
-                    &app().config.company_ip.clone(),
-                    &app().config.company_port.clone(),
-                ) {
-                    set_proxy(&ip, port);
-                    refresh_status("GlobalProtect 已连接，代理已切回公司配置。");
-                    balloon("代理切换", "GlobalProtect 已连接，代理切回公司配置。");
-                }
-            } else if changed || force {
-                refresh_status("GlobalProtect 还连着，代理保持公司配置。");
-            }
-            return;
-        }
-        if app().manual_hold {
-            // 用户手动切了公司默认配置，保持不动
-            return;
-        }
-        detect_phone_ip();
-        sync_config_from_ui();
-        let parsed = parse_ip_port(&app().config.phone_ip.clone(), &app().config.phone_port.clone());
-        match parsed {
-            None => {
-                app().phone_pending = true;
-                refresh_status("检测到手机热点，已填入手机 IP；填上端口后会自动切换。");
-            }
-            Some((ip, port)) => {
-                let (_, server) = current_proxy();
-                if !changed && !force && server == format!("{}:{}", ip, port) {
-                    app().phone_pending = false;
-                    return;
-                }
-                if test_port(&ip, port, 800) {
-                    app().phone_pending = false;
-                    app().config.save();
-                    set_proxy(&ip, port);
-                    arm_return_timer();
-                    refresh_status("检测到手机热点，已自动切到手机代理。");
-                    if IsWindowVisible(app().hwnd) == 0 && !app().first_auto {
-                        balloon(
-                            "代理切换",
-                            &format!("手机热点{}，已切到手机代理 {}:{}", ssid, ip, port),
-                        );
-                    }
-                } else {
-                    app().phone_pending = true;
-                    if changed || force {
-                        refresh_status("检测到手机热点，但手机代理暂时连不上，开好后会自动切换。");
-                    }
-                }
-            }
-        }
-    } else {
-        a.phone_pending = false;
-        if changed || force {
-            if ssid.is_empty() {
-                refresh_status("");
-            } else {
-                refresh_status("当前 WiFi 不是公司网也不是手机热点，代理保持不变。");
-            }
-        }
-    }
-}
-
 // ---------- Window ----------
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND => {
-            handle_command((wparam & 0xFFFF) as usize);
+            let id = (wparam & 0xFFFF) as usize;
+            let notify = (wparam >> 16) & 0xFFFF;
+            // 输入框焦点变化：重绘设置弹窗，焦点框边框变橙/恢复
+            if hwnd == app().settings_hwnd
+                && matches!(id, ID_COMPANY_IP | ID_COMPANY_PORT | ID_PHONE_PORT | ID_COMPANY_SSID | ID_PHONE_SSID)
+                && (notify == 0x0100 /* EN_SETFOCUS */ || notify == 0x0200 /* EN_KILLFOCUS */)
+            {
+                app().focused_edit = if notify == 0x0100 { id } else { 0 };
+                InvalidateRect(hwnd, null(), 0);
+                return 0;
+            }
+            handle_command(id);
             0
         }
         WM_TIMER => {
             if wparam == TIMER_RETURN {
                 KillTimer(hwnd, TIMER_RETURN);
                 log_line("return timer fired, switching to company");
-                balloon("代理切换", "自动切回公司配置。");
+                balloon("代理切换", "自动切回公司模式。");
                 app().silent_return = true;
-                start_wifi_switch(0);
+                app().manual_hold = false;
+                if eq_norm(&app().cached_ssid.clone(), &app().config.company_ssid.clone()) {
+                    apply_mode(MODE_COMPANY, "", "已自动切回公司模式。");
+                } else {
+                    start_wifi_switch(0);
+                }
             } else if wparam == TIMER_STARTUP {
                 KillTimer(hwnd, TIMER_STARTUP);
-                check_gp_transition();
                 refresh_status("");
-                auto_switch(true);
-                app().first_auto = false;
-            } else {
-                check_gp_transition();
-                auto_switch(false);
+                spawn_probe(false);
+            } else if !app().switching {
+                spawn_probe(false);
             }
             0
         }
         WM_WIFI_RESULT => {
             handle_wifi_result(wparam, lparam);
+            0
+        }
+        WM_PROBE_RESULT => {
+            handle_probe_result();
             0
         }
         WM_SHOW_MAIN => {
@@ -1505,26 +1462,458 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_PAINT => {
-            let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if hwnd != app().hwnd {
+            if hwnd == app().hwnd {
+                paint_supersampled(hwnd, paint_main_content);
+            } else if hwnd == app().settings_hwnd {
+                paint_supersampled(hwnd, paint_settings_content);
+            } else {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                BeginPaint(hwnd, &mut ps);
                 EndPaint(hwnd, &ps);
-                return 0;
             }
-            let brush = CreateSolidBrush(ORANGE);
-            let rect = RECT { left: s(28), top: s(82), right: s(72), bottom: s(85) };
-            FillRect(hdc, &rect, brush);
-            DeleteObject(brush);
-            EndPaint(hwnd, &ps);
             0
         }
-        WM_CTLCOLORSTATIC => {
+        WM_ERASEBKGND => {
+            if hwnd == app().hwnd || hwnd == app().settings_hwnd {
+                1
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_LBUTTONDOWN => {
+            if hwnd == app().settings_hwnd {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                // 点在自绘圆角框内边距区域也聚焦对应输入框
+                let mut focused = false;
+                for id in [ID_COMPANY_IP, ID_COMPANY_PORT, ID_COMPANY_SSID, ID_PHONE_PORT, ID_PHONE_SSID] {
+                    if point_in(&edit_field_rect(id), x, y) {
+                        SetFocus(edit_hwnd(id));
+                        focused = true;
+                        break;
+                    }
+                }
+                if focused {
+                    return 0;
+                }
+                match settings_hit_test(x, y) {
+                    0 => {
+                        app().set_auto = !app().set_auto;
+                        InvalidateRect(hwnd, null(), 0);
+                        handle_command(ID_CHK_AUTO);
+                    }
+                    1 => {
+                        app().set_boot = !app().set_boot;
+                        InvalidateRect(hwnd, null(), 0);
+                        handle_command(ID_CHK_BOOT);
+                    }
+                    2 => handle_command(ID_BTN_CLOSE_SETTINGS),
+                    _ => {}
+                }
+            } else if hwnd == app().hwnd {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                match hit_test(x, y) {
+                    0 if !app().switching => handle_command(ID_BTN_COMPANY),
+                    1 if !app().switching => handle_command(ID_BTN_PHONE),
+                    2 if !app().switching => handle_command(ID_BTN_DIRECT),
+                    3 => handle_command(ID_BTN_SETTINGS),
+                    _ => {}
+                }
+            }
+            0
+        }
+        WM_MOUSEMOVE => {
+            if hwnd == app().settings_hwnd {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let h = settings_hit_test(x, y);
+                if h != app().settings_hover {
+                    app().settings_hover = h;
+                    InvalidateRect(hwnd, null(), 0);
+                    let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                    tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    TrackMouseEvent(&mut tme);
+                }
+                let over_edit = [ID_COMPANY_IP, ID_COMPANY_PORT, ID_COMPANY_SSID, ID_PHONE_PORT, ID_PHONE_SSID]
+                    .iter()
+                    .any(|&id| point_in(&edit_field_rect(id), x, y));
+                SetCursor(LoadCursorW(
+                    null_mut(),
+                    if over_edit { IDC_IBEAM } else if h >= 0 { IDC_HAND } else { IDC_ARROW },
+                ));
+            } else if hwnd == app().hwnd {
+                let x = (lparam & 0xFFFF) as i16 as i32;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
+                let h = hit_test(x, y);
+                if h != app().hover {
+                    app().hover = h;
+                    InvalidateRect(hwnd, null(), 0);
+                    let mut tme: TRACKMOUSEEVENT = std::mem::zeroed();
+                    tme.cbSize = std::mem::size_of::<TRACKMOUSEEVENT>() as u32;
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = hwnd;
+                    TrackMouseEvent(&mut tme);
+                }
+                SetCursor(LoadCursorW(null_mut(), if h >= 0 { IDC_HAND } else { IDC_ARROW }));
+            }
+            0
+        }
+        WM_MOUSELEAVE => {
+            if hwnd == app().hwnd && app().hover != -1 {
+                app().hover = -1;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            if hwnd == app().settings_hwnd && app().settings_hover != -1 {
+                app().settings_hover = -1;
+                InvalidateRect(hwnd, null(), 0);
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
             let hdc = wparam as HDC;
             SetBkMode(hdc, TRANSPARENT as i32);
             SetTextColor(hdc, INK);
             GetStockObject(WHITE_BRUSH) as LRESULT
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+
+// ---------- 主窗口自绘（现代样式，逻辑像素坐标，统一经 s() 缩放） ----------
+// 布局：窗口 440x400，左右边距 28，内容宽 384
+// 标题 y24 / 橙线 y62 / 状态卡片 y82 h134 / 分段开关 y236 h48 / 提示 y292 / 底部行 y322 / 页脚 y364
+fn seg_rect(i: i32) -> RECT {
+    // 分段开关容器 28,236,384,48，内边距 4，三等分
+    let inner_w = 384 - 8;
+    let w = inner_w / 3;
+    let x = 28 + 4 + i * w;
+    RECT { left: s(x), top: s(240), right: s(x + w), bottom: s(280) }
+}
+fn settings_rect() -> RECT {
+    RECT { left: s(332), top: s(318), right: s(412), bottom: s(352) }
+}
+fn hit_test(x: i32, y: i32) -> i32 {
+    for i in 0..3 {
+        let r = seg_rect(i);
+        if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+            return i;
+        }
+    }
+    let r = settings_rect();
+    if x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+        return 3;
+    }
+    -1
+}
+
+unsafe fn make_font(size: i32, weight: i32) -> HFONT {
+    CreateFontW(
+        -s(size), 0, 0, 0, weight, 0, 0, 0,
+        1, // DEFAULT_CHARSET
+        0, 0,
+        5, // CLEARTYPE_QUALITY
+        0,
+        wide("Microsoft YaHei UI").as_ptr(),
+    )
+}
+unsafe fn draw_text(hdc: HDC, text: &str, rect: &mut RECT, font: HFONT, color: u32, flags: u32) {
+    let old = SelectObject(hdc, font);
+    SetTextColor(hdc, color);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    let w = wide(text);
+    DrawTextW(hdc, w.as_ptr(), -1, rect, flags);
+    SelectObject(hdc, old);
+}
+unsafe fn fill_round(hdc: HDC, rect: &RECT, radius: i32, color: u32) {
+    let brush = CreateSolidBrush(color);
+    let pen = CreatePen(0 /* PS_SOLID */, 1, color);
+    let old_b = SelectObject(hdc, brush);
+    let old_p = SelectObject(hdc, pen);
+    RoundRect(hdc, rect.left, rect.top, rect.right, rect.bottom, s(radius * 2), s(radius * 2));
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+fn rect(x: i32, y: i32, w: i32, h: i32) -> RECT {
+    RECT { left: s(x), top: s(y), right: s(x + w), bottom: s(y + h) }
+}
+
+// 4 倍超采样双缓冲：内容先画到 4 倍内存 DC（MM_ANISOTROPIC 变换，
+// 现有逻辑坐标/字号自动放大 4 倍），再 HALFTONE 缩回窗口，圆角边缘平滑无锯齿。
+unsafe fn paint_supersampled(hwnd: HWND, content: unsafe fn(HDC, i32, i32)) {
+    const SS: i32 = 4;
+    let mut ps: PAINTSTRUCT = std::mem::zeroed();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut client: RECT = std::mem::zeroed();
+    GetClientRect(hwnd, &mut client);
+    let w = (client.right - client.left).max(1);
+    let h = (client.bottom - client.top).max(1);
+    let mem = CreateCompatibleDC(hdc);
+    let bmp = CreateCompatibleBitmap(hdc, w * SS, h * SS);
+    let old_bmp = SelectObject(mem, bmp);
+    SetMapMode(mem, MM_ANISOTROPIC as i32);
+    SetWindowExtEx(mem, w, h, null_mut());
+    SetViewportExtEx(mem, w * SS, h * SS, null_mut());
+    content(mem, w, h);
+    SetStretchBltMode(hdc, HALFTONE as i32);
+    SetBrushOrgEx(hdc, 0, 0, null_mut());
+    StretchBlt(hdc, 0, 0, w, h, mem, 0, 0, w, h, SRCCOPY);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(hwnd, &ps);
+}
+
+unsafe fn paint_main_content(hdc: HDC, w: i32, h: i32) {
+    // 白底
+    let client = RECT { left: 0, top: 0, right: w, bottom: h };
+    let bg = CreateSolidBrush(WHITE);
+    FillRect(hdc, &client, bg);
+    DeleteObject(bg);
+
+    let a = app();
+    let f_title = make_font(22, 700);
+    let f_small = make_font(12, 400);
+    let f_label = make_font(12, 400);
+    let f_mode = make_font(26, 700);
+    let f_mode_en = make_font(14, 400);
+    let f_info = make_font(13, 400);
+    let f_seg = make_font(15, 400);
+    let f_seg_bold = make_font(15, 700);
+    let f_foot = make_font(11, 400);
+
+    // 标题行
+    draw_text(hdc, "代理切换", &mut rect(28, 24, 200, 32), f_title, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, "Proxy Switch · v3.0", &mut rect(212, 24, 200, 32), f_small, SLATE, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    // 橙色短横线
+    fill_round(hdc, &rect(28, 54, 36, 3), 2, ORANGE);
+
+    // 状态卡片
+    fill_round(hdc, &rect(28, 82, 384, 134), 14, CARD_BG);
+    draw_text(hdc, "当 前 模 式", &mut rect(48, 100, 200, 18), f_label, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let (mode_cn, mode_en) = match a.mode {
+        Some(MODE_COMPANY) => ("公司", "Company"),
+        Some(MODE_PROXY) => ("代理", "OpenClash"),
+        Some(MODE_DIRECT) => ("直连", "Direct"),
+        _ => ("判定中…", ""),
+    };
+    draw_text(hdc, mode_cn, &mut rect(48, 120, 130, 38), f_mode, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if !mode_en.is_empty() {
+        // 英文辅助紧跟模式名（按中文字符数估算偏移）
+        let cn_w = mode_cn.chars().count() as i32 * 27;
+        draw_text(hdc, mode_en, &mut rect(48 + cn_w + 8, 128, 160, 30), f_mode_en, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    }
+    let wifi_line = if a.cached_ssid.is_empty() {
+        "WiFi    未连接".to_string()
+    } else {
+        format!("WiFi    {}", a.cached_ssid)
+    };
+    draw_text(hdc, &wifi_line, &mut rect(48, 164, 344, 20), f_info, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    let proxy_line = if a.mode == Some(MODE_DIRECT) || a.cached_proxy.contains("已关闭") {
+        "代理    已关闭".to_string()
+    } else {
+        format!("代理    {}", a.cached_proxy.trim_start_matches("代理地址："))
+    };
+    draw_text(hdc, &proxy_line, &mut rect(48, 186, 344, 20), f_info, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    // 三模式分段开关
+    fill_round(hdc, &rect(28, 236, 384, 48), 24, SEG_BG);
+    for i in 0..3i32 {
+        let r = seg_rect(i);
+        let active = a.mode == Some(i as usize);
+        if active {
+            fill_round(hdc, &r, 20, ORANGE);
+        } else if a.hover == i && !a.switching {
+            fill_round(hdc, &r, 20, BORDER);
+        }
+        let mut tr = r;
+        draw_text(
+            hdc,
+            mode_name(i as usize),
+            &mut tr,
+            if active { f_seg_bold } else { f_seg },
+            if active { WHITE } else { SLATE },
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+
+    // 提示行
+    if !a.status_note.is_empty() {
+        draw_text(hdc, &a.status_note.clone(), &mut rect(28, 292, 384, 20), f_small, SLATE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    // 底部行：自动判定 + 设置按钮
+    let auto_text = format!("自动判定  {}", if a.config.auto_switch { "开" } else { "关" });
+    draw_text(hdc, &auto_text, &mut rect(28, 318, 200, 34), f_info, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let sr = settings_rect();
+    fill_round(hdc, &sr, 8, if a.hover == 3 { SEG_BG } else { WHITE });
+    let pen = CreatePen(0, 1.max(s(1)), BORDER);
+    let old_p = SelectObject(hdc, pen);
+    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    RoundRect(hdc, sr.left, sr.top, sr.right, sr.bottom, s(16), s(16));
+    SelectObject(hdc, old_p);
+    SelectObject(hdc, old_b);
+    DeleteObject(pen);
+    let mut sr2 = sr;
+    draw_text(hdc, "设置", &mut sr2, f_info, INK, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // 页脚
+    draw_text(hdc, "关窗口收进托盘，退出在托盘右键", &mut rect(28, 364, 300, 18), f_foot, FAINT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    for f in [f_title, f_small, f_label, f_mode, f_mode_en, f_info, f_seg, f_seg_bold, f_foot] {
+        DeleteObject(f);
+    }
+}
+
+// ---------- 设置弹窗自绘（与主窗口同一设计语言） ----------
+// 布局：窗口 470x672，边距 28，内容宽 414，卡片内边距 20（x48..422）
+// 标题 y18 / 橙线 y62 / 卡片1 公司 y68 h174 / 卡片2 代理 y254 h174
+// 卡片3 选项 y440 h128（标题454 / 开关行486、522 各高30 / 底边568，底内边距16）
+// 状态行 y578 / 保存按钮 y610 h42 / 窗口底边距20
+// 输入框：自绘白色圆角框（圆角8，边框 #D8DEE1，聚焦橙边），EDIT 无边框内缩其中
+fn edit_field_pos(id: usize) -> (i32, i32, i32, i32) {
+    // (x, y, w, h) 逻辑像素，外框尺寸
+    match id {
+        ID_COMPANY_IP => (48, 130, 240, 36),
+        ID_COMPANY_PORT => (306, 130, 116, 36),
+        ID_COMPANY_SSID => (48, 192, 374, 36),
+        ID_PHONE_PORT => (48, 316, 142, 36),
+        ID_PHONE_SSID => (48, 378, 374, 36),
+        _ => (0, 0, 0, 0),
+    }
+}
+fn edit_field_rect(id: usize) -> RECT {
+    let (x, y, w, h) = edit_field_pos(id);
+    rect(x, y, w, h)
+}
+unsafe fn edit_hwnd(id: usize) -> HWND {
+    let a = app();
+    match id {
+        ID_COMPANY_IP => a.company_ip,
+        ID_COMPANY_PORT => a.company_port,
+        ID_COMPANY_SSID => a.company_ssid_edit,
+        ID_PHONE_PORT => a.phone_port,
+        ID_PHONE_SSID => a.phone_ssid_edit,
+        _ => null_mut(),
+    }
+}
+fn point_in(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+unsafe fn draw_edit_box(hdc: HDC, id: usize) {
+    let r = edit_field_rect(id);
+    fill_round(hdc, &r, 8, WHITE);
+    let focused = app().focused_edit == id;
+    let pen = CreatePen(0, 1.max(s(1)), if focused { ORANGE } else { BORDER });
+    let old_p = SelectObject(hdc, pen);
+    let old_b = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+    RoundRect(hdc, r.left, r.top, r.right, r.bottom, s(16), s(16));
+    SelectObject(hdc, old_p);
+    SelectObject(hdc, old_b);
+    DeleteObject(pen);
+}
+fn toggle_rect(row: i32) -> RECT {
+    rect(366, 486 + row * 36, 56, 30)
+}
+fn save_rect() -> RECT {
+    rect(28, 610, 414, 42)
+}
+fn settings_hit_test(x: i32, y: i32) -> i32 {
+    for row in 0..2 {
+        let r = toggle_rect(row);
+        // 命中区横向扩到整行，方便点
+        if x >= s(48) && x < r.right && y >= r.top && y < r.bottom {
+            return row;
+        }
+    }
+    let r = save_rect();
+    if point_in(&r, x, y) {
+        return 2;
+    }
+    -1
+}
+unsafe fn draw_toggle(hdc: HDC, r: &RECT, on: bool) {
+    fill_round(hdc, r, 16, if on { ORANGE } else { BORDER });
+    // 圆钮
+    let d = r.bottom - r.top - s(6);
+    let kx = if on { r.right - s(3) - d } else { r.left + s(3) };
+    let brush = CreateSolidBrush(WHITE);
+    let pen = CreatePen(0, 1, WHITE);
+    let old_b = SelectObject(hdc, brush);
+    let old_p = SelectObject(hdc, pen);
+    Ellipse(hdc, kx, r.top + s(3), kx + d, r.top + s(3) + d);
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+unsafe fn paint_settings_content(hdc: HDC, w: i32, h: i32) {
+    let client = RECT { left: 0, top: 0, right: w, bottom: h };
+    let bg = CreateSolidBrush(WHITE);
+    FillRect(hdc, &client, bg);
+    DeleteObject(bg);
+
+    let a = app();
+    let f_title = make_font(22, 700);
+    let f_small = make_font(12, 400);
+    let f_card = make_font(15, 700);
+    let f_label = make_font(13, 400);
+    let f_row = make_font(14, 400);
+    let f_btn = make_font(15, 700);
+
+    // 标题行
+    draw_text(hdc, "设置", &mut rect(28, 18, 120, 30), f_title, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, "Settings", &mut rect(272, 18, 170, 30), f_small, SLATE, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    fill_round(hdc, &rect(28, 62, 36, 3), 2, ORANGE);
+
+    // 卡片1：公司（代理 IP/端口 + 公司 WiFi 名称）
+    fill_round(hdc, &rect(28, 68, 414, 174), 14, CARD_BG);
+    draw_text(hdc, "公司", &mut rect(48, 82, 80, 24), f_card, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, "Company", &mut rect(88, 84, 120, 22), f_small, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, "代理 IP 地址", &mut rect(48, 112, 160, 16), f_label, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, "端口 Port", &mut rect(306, 112, 116, 16), f_label, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_edit_box(hdc, ID_COMPANY_IP);
+    draw_edit_box(hdc, ID_COMPANY_PORT);
+    draw_text(hdc, "公司 WiFi 名称", &mut rect(48, 174, 200, 16), f_label, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_edit_box(hdc, ID_COMPANY_SSID);
+
+    // 卡片2：代理（代理端口 + 网关无代理时切换的手机热点名称）
+    fill_round(hdc, &rect(28, 254, 414, 174), 14, CARD_BG);
+    draw_text(hdc, "代理", &mut rect(48, 268, 80, 24), f_card, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, "Proxy", &mut rect(88, 270, 100, 22), f_small, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, "代理端口 Port", &mut rect(48, 298, 160, 16), f_label, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_edit_box(hdc, ID_PHONE_PORT);
+    draw_text(hdc, "手机热点 / 家里路由器 OpenClash，网关 IP 自动检测", &mut rect(206, 316, 216, 36), f_small, FAINT, DT_LEFT | DT_VCENTER | DT_WORDBREAK);
+    draw_text(hdc, "手机热点名称（网关无代理时切换）", &mut rect(48, 360, 340, 16), f_label, SLATE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_edit_box(hdc, ID_PHONE_SSID);
+
+    // 卡片3：选项
+    fill_round(hdc, &rect(28, 440, 414, 128), 14, CARD_BG);
+    draw_text(hdc, "选项", &mut rect(48, 454, 120, 24), f_card, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, "自动判定模式（公司 / 代理 / 直连）", &mut rect(48, 486, 310, 30), f_row, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_text(hdc, "开机自启（托盘运行，关窗口不退出）", &mut rect(48, 522, 310, 30), f_row, INK, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    draw_toggle(hdc, &toggle_rect(0), a.set_auto);
+    draw_toggle(hdc, &toggle_rect(1), a.set_boot);
+
+    // 状态行
+    if !a.settings_text.is_empty() {
+        draw_text(hdc, &a.settings_text.clone(), &mut rect(28, 578, 414, 24), f_label, SLATE, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS);
+    }
+
+    // 保存按钮
+    let sr = save_rect();
+    fill_round(hdc, &sr, 12, if a.settings_hover == 2 { 0x000045E0 } else { ORANGE });
+    let mut sr2 = sr;
+    draw_text(hdc, "保存并关闭", &mut sr2, f_btn, WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    for f in [f_title, f_small, f_card, f_label, f_row, f_btn] {
+        DeleteObject(f);
     }
 }
 
@@ -1589,23 +1978,39 @@ fn main() {
         }
 
         let config = Config::load();
+        let (proxy_enabled, proxy_server) = current_proxy();
+        let initial_proxy = if proxy_enabled {
+            format!("代理地址：{}", proxy_server)
+        } else {
+            "代理已关闭（直连）".to_string()
+        };
         let scale = GetDpiForSystem() as f32 / 96.0;
         APP = Some(App {
             hwnd: null_mut(),
             settings_hwnd: null_mut(),
             settings_status: null_mut(),
-            sub_company: null_mut(),
-            sub_phone: null_mut(),
+            auto_label: null_mut(),
             status: null_mut(),
             wifi: null_mut(),
             company_ip: null_mut(),
             company_port: null_mut(),
-            phone_ip: null_mut(),
             phone_port: null_mut(),
+            company_ssid_edit: null_mut(),
+            phone_ssid_edit: null_mut(),
             chk_auto: null_mut(),
             chk_boot: null_mut(),
             btn_company: null_mut(),
             btn_phone: null_mut(),
+            btn_direct: null_mut(),
+            font: null_mut(),
+            font_big: null_mut(),
+            mode: None,
+            cached_ssid: String::new(),
+            cached_gateway: String::new(),
+            cached_proxy: initial_proxy,
+            gp_cached: false,
+            probe_inflight: false,
+            pending_manual_proxy: false,
             switching: false,
             pending_target: 0,
             prev_ssid: String::new(),
@@ -1618,6 +2023,13 @@ fn main() {
             gp_was_connected: None,
             gp_disconnected_at: None,
             gp_grace_until: None,
+            status_note: String::new(),
+            hover: -1,
+            set_auto: false,
+            set_boot: false,
+            settings_hover: -1,
+            settings_text: String::new(),
+            focused_edit: 0,
             first_auto: true,
             really_exit: false,
             tray_hint_shown: minimized,
@@ -1648,7 +2060,7 @@ fn main() {
         RegisterClassW(&wc);
 
         let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        let mut rect = RECT { left: 0, top: 0, right: s(440), bottom: s(440) };
+        let mut rect = RECT { left: 0, top: 0, right: s(440), bottom: s(400) };
         AdjustWindowRect(&mut rect, style, 0);
         let hwnd = CreateWindowExW(
             0,
@@ -1689,21 +2101,10 @@ fn main() {
         );
         let cfg = app().config.clone();
 
-        // ---- 主窗口：只有两个切换按钮 + 设置入口 ----
-        let label = |text: &str, x: i32, y: i32, w: i32, f: HFONT| {
-            create_control("STATIC", text, 0, x, y, w, 28, 0, f)
-        };
-        create_control("STATIC", "代理切换", 0, 28, 16, 200, 40, 0, font_title);
-        label("PROXY SWITCH", 28, 56, 200, font_small);
-        app().wifi = create_control("STATIC", "", 2 /* SS_RIGHT */, 186, 30, 226, 26, ID_WIFI, font_small);
-        app().status = create_control("STATIC", "", 0, 28, 100, 384, 76, ID_STATUS, font);
-
-        app().btn_company = create_control("BUTTON", "切换到公司网络", BS_PUSHBUTTON as u32, 28, 192, 384, 62, ID_BTN_COMPANY, font_big);
-        app().sub_company = create_control("STATIC", "", 1 /* SS_CENTER */, 28, 258, 384, 24, 0, font_small);
-        app().btn_phone = create_control("BUTTON", "切换到手机网络", BS_PUSHBUTTON as u32, 28, 292, 384, 62, ID_BTN_PHONE, font_big);
-        app().sub_phone = create_control("STATIC", "", 1 /* SS_CENTER */, 28, 358, 384, 24, 0, font_small);
-        label("关窗口收进托盘，退出在托盘右键。 v2.7", 28, 398, 280, font_small);
-        create_control("BUTTON", "设置", BS_PUSHBUTTON as u32, 332, 392, 80, 34, ID_BTN_SETTINGS, font);
+        app().font = font;
+        app().font_big = font_big;
+        let _ = font_title;
+        // ---- 主窗口全自绘（见 paint_main），无子控件 ----
 
         // ---- 设置弹窗：所有设置都收在这里 ----
         let settings_class = wide("ProxySwitchSettings");
@@ -1721,7 +2122,7 @@ fn main() {
         };
         RegisterClassW(&swc);
         let sstyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
-        let mut srect = RECT { left: 0, top: 0, right: s(470), bottom: s(564) };
+        let mut srect = RECT { left: 0, top: 0, right: s(470), bottom: s(672) };
         AdjustWindowRect(&mut srect, sstyle, 0);
         let settings_hwnd = CreateWindowExW(
             0,
@@ -1738,44 +2139,28 @@ fn main() {
             null(),
         );
         app().settings_hwnd = settings_hwnd;
-        let label_s = |text: &str, x: i32, y: i32, w: i32, f: HFONT| {
-            create_control_in(settings_hwnd, "STATIC", text, 0, x, y, w, 28, 0, f)
-        };
-        let ctl_s = |class: &str, text: &str, style: u32, x: i32, y: i32, w: i32, h: i32, id: usize, f: HFONT| {
-            create_control_in(settings_hwnd, class, text, style, x, y, w, h, id, f)
-        };
-
-        label_s("公司代理  Company", 28, 24, 220, font_bold);
-        label_s("IP 地址", 28, 54, 120, font_small);
-        label_s("端口 Port", 300, 54, 120, font_small);
-        app().company_ip = ctl_s("EDIT", &cfg.company_ip, WS_BORDER | ES_AUTOHSCROLL as u32, 28, 78, 250, 30, ID_COMPANY_IP, font);
-        app().company_port = ctl_s("EDIT", &cfg.company_port, WS_BORDER | ES_AUTOHSCROLL as u32, 300, 78, 142, 30, ID_COMPANY_PORT, font);
-
-        label_s("手机代理  Phone", 28, 132, 220, font_bold);
-        ctl_s("BUTTON", "自动检测手机 IP", BS_PUSHBUTTON as u32, 292, 128, 150, 30, ID_BTN_DETECT, font_small);
-        label_s("IP 地址（连上手机热点后点自动检测）", 28, 164, 280, font_small);
-        label_s("端口 Port", 300, 164, 120, font_small);
-        app().phone_ip = ctl_s("EDIT", &cfg.phone_ip, WS_BORDER | ES_AUTOHSCROLL as u32, 28, 188, 250, 30, ID_PHONE_IP, font);
-        app().phone_port = ctl_s("EDIT", &cfg.phone_port, WS_BORDER | ES_AUTOHSCROLL as u32, 300, 188, 142, 30, ID_PHONE_PORT, font);
-
-        ctl_s("BUTTON", "测试手机代理连通性", BS_PUSHBUTTON as u32, 28, 234, 200, 36, ID_BTN_TEST, font);
-        ctl_s("BUTTON", "公司默认配置", BS_PUSHBUTTON as u32, 242, 234, 200, 36, ID_BTN_OFF, font);
-        ctl_s("BUTTON", "检测路由器代理端口（家里 WiFi）", BS_PUSHBUTTON as u32, 28, 282, 414, 36, ID_BTN_DETECT_ROUTER, font);
-
-        app().chk_auto = ctl_s(
-            "BUTTON",
-            "按 WiFi 自动切换（公司 WiFi 用公司代理，手机热点用手机代理）",
-            BS_AUTOCHECKBOX as u32, 28, 330, 414, 30, ID_CHK_AUTO, font,
+        app().set_auto = cfg.auto_switch;
+        app().set_boot = autostart_on();
+        // 设置弹窗自绘（见 paint_settings_content），只有输入框是子控件
+        let edit_font = CreateFontW(
+            -s(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0,
+            wide("Microsoft YaHei UI").as_ptr(),
         );
-        set_checked(app().chk_auto, cfg.auto_switch);
-        app().chk_boot = ctl_s(
-            "BUTTON",
-            "开机自启（登录后自动在托盘运行，关窗口不退出）",
-            BS_AUTOCHECKBOX as u32, 28, 362, 414, 30, ID_CHK_BOOT, font,
-        );
-        set_checked(app().chk_boot, autostart_on());
-        app().settings_status = ctl_s("STATIC", "", 0, 28, 402, 414, 76, 0, font);
-        ctl_s("BUTTON", "保存并关闭", BS_PUSHBUTTON as u32, 28, 490, 414, 42, ID_BTN_CLOSE_SETTINGS, font_bold);
+        // 输入框外框自绘（白色圆角8+细边框，聚焦橙边，见 draw_edit_box），
+        // EDIT 本身无边框，内缩 10px 横向、垂直居中，背景白与外框一致
+        let edit_s = |text: &str, id: usize| {
+            let (x, y, w, h) = edit_field_pos(id);
+            create_control_in(
+                settings_hwnd, "EDIT", text,
+                WS_TABSTOP | ES_AUTOHSCROLL as u32,
+                x + 10, y + (h - 22) / 2, w - 20, 22, id, edit_font,
+            )
+        };
+        app().company_ip = edit_s(&cfg.company_ip, ID_COMPANY_IP);
+        app().company_port = edit_s(&cfg.company_port, ID_COMPANY_PORT);
+        app().company_ssid_edit = edit_s(&cfg.company_ssid, ID_COMPANY_SSID);
+        app().phone_port = edit_s(&cfg.phone_port, ID_PHONE_PORT);
+        app().phone_ssid_edit = edit_s(&cfg.phone_ssid, ID_PHONE_SSID);
 
         tray_add(icon);
         SetTimer(hwnd, TIMER_ID, 5000, None);
